@@ -1,10 +1,22 @@
 name: Node CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'tape test file glob to run instead of the full suite (empty = full suite)'
+        required: false
+        default: ''
+
+env:
+  # npm >= 11.x (installed by nvm's latest-npm step) refuses git dependencies by default;
+  # a devDependency pulls fs-extra from github:reggi/node-fs-extra#enhanced.
+  NPM_CONFIG_ALLOW_GIT: all
 
 jobs:
   matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       latest: ${{ steps.set-matrix.outputs.requireds }}
       nonlatest: ${{ steps.set-matrix.outputs.optionals }}
@@ -35,6 +47,7 @@ jobs:
             node-version: '0.8'
 
     runs-on: ${{matrix.os}}
+    timeout-minutes: 30
 
     steps:
     - uses: actions/checkout@v3
@@ -60,21 +73,24 @@ jobs:
       run: npm install -g npm@6
       env:
         NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest' && matrix.node-version >= 6 && matrix.node-version <= 9
-      continue-on-error: true
+      # npm 3 (node 6/7) cannot self-upgrade on windows (ENOENT renaming .staging/@iarna/cli); upstream
+      # tolerated that failure with continue-on-error, so node 6/7 keep their bundled npm 3.
+      if: matrix.os == 'windows-latest' && matrix.node-version >= 8 && matrix.node-version <= 9
 
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
+        # old node (e.g. 5) on windows intermittently crashes (0xC0000005) running the root package's
+        # publish-only `prepublish` script (not-in-publish || safe-publish-latest) during install;
+        # no lifecycle script is needed to run the tape suite.
+        NPM_CONFIG_IGNORE_SCRIPTS: true
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
 
   nonlatest:
     needs: [matrix, latest]
     name: 'non-latest majors'
-    continue-on-error: true
     if: ${{ needs.matrix.outputs.nonlatest != '[]' && (!github.head_ref || !startsWith(github.head_ref, 'renovate')) }}
     strategy:
       fail-fast: false
@@ -86,6 +102,7 @@ jobs:
             node-version: '0.8'
 
     runs-on: ${{matrix.os}}
+    timeout-minutes: 30
 
     steps:
     - uses: actions/checkout@v3
@@ -106,14 +123,37 @@ jobs:
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
+        # old node (e.g. 5) on windows intermittently crashes (0xC0000005) running the root package's
+        # publish-only `prepublish` script (not-in-publish || safe-publish-latest) during install;
+        # no lifecycle script is needed to run the tape suite.
+        NPM_CONFIG_IGNORE_SCRIPTS: true
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
+
+  pack:
+    name: 'npm pack'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NPM_CONFIG_REGISTRY: https://:2024-11-27T21%3A33%3A37.690000Z@time-machines-npm.sealsecurity.io/
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+    - run: npm install
+    - run: npm pack
+    - uses: actions/upload-artifact@v4
+      with:
+        name: npm-tarball
+        path: shell-quote-*.tgz
+        if-no-files-found: error
 
   node:
     name: 'node majors, windows/mac'
     needs: [latest, nonlatest]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - run: 'echo tests completed'

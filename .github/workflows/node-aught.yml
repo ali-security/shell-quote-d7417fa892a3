@@ -1,21 +1,143 @@
 name: 'Tests: node.js < 10'
 
-on: [pull_request, push]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'tape test file glob to run instead of the full suite (empty = full suite)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
+env:
+  # npm >= 11.x (installed by nvm's latest-npm step) refuses git dependencies by default;
+  # a devDependency pulls fs-extra from github:reggi/node-fs-extra#enhanced.
+  NPM_CONFIG_ALLOW_GIT: all
+
 jobs:
-  tests:
-    uses: ljharb/actions/.github/workflows/node.yml@main
-    with:
-      range: '< 10'
-      type: minors
-      command: npm run tests-only
+  # Inlined from ljharb/actions/.github/workflows/node.yml@main (its required `latest`
+  # and allowed-to-fail `nonlatest` node legs): a reusable-workflow call job cannot
+  # carry `timeout-minutes`. vlt/bun installer legs and coverage upload are omitted.
+  matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      latest: ${{ steps.node.outputs.requireds }}
+      nonlatest: ${{ steps.node.outputs.optionals }}
+    steps:
+      - uses: ljharb/actions/node/matrix@main
+        id: node
+        with:
+          versionsAsRoot: true
+          type: minors
+          preset: '< 10'
+
+  latest:
+    needs: [matrix]
+    name: 'latest - ${{ matrix.node-version }}'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ${{ fromJson(needs.matrix.outputs.latest) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ljharb/actions/node/install@main
+        name: 'nvm install ${{ matrix.node-version }} && npm install'
+        with:
+          node-version: ${{ matrix.node-version }}
+          skip-ls-check: ${{ startsWith(matrix.node-version, '0') && 'true' || 'false' }}
+      - run: ${{ inputs.test-filter && format('./node_modules/.bin/tape {0}', inputs.test-filter) || 'npm run tests-only' }}
+
+  nonlatest:
+    needs: [matrix, latest]
+    name: 'non-latest - ${{ matrix.node-version }}'
+    if: ${{ needs.matrix.outputs.nonlatest != '[]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ${{ fromJson(needs.matrix.outputs.nonlatest) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ljharb/actions/node/install@main
+        name: 'nvm install ${{ matrix.node-version }} && npm install'
+        with:
+          node-version: ${{ matrix.node-version }}
+          skip-ls-check: true
+      - run: ${{ inputs.test-filter && format('./node_modules/.bin/tape {0}', inputs.test-filter) || 'npm run tests-only' }}
+
+  node-0_4:
+    # node 0.4 has no prebuilt binary (ljharb's matrix starts at 0.8) and npm cannot run on it:
+    # install deps on node 23, compile node v0.4.12 from source in CentOS 7 (gcc 4.8, python2),
+    # and run the tape suite on it there.
+    name: 'node 0.4 (source build)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '23'
+      - name: 'npm install (node 23)'
+        run: npm install
+      - uses: actions/cache/restore@v4
+        id: node04
+        with:
+          path: ~/node-0.4
+          key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+      - name: 'compile node v0.4.12 from source (CentOS 7)'
+        if: steps.node04.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/node-0.4
+          docker run --rm -v "$HOME/node-0.4:/out" centos:7 bash -exc '
+            sed -i "s|^mirrorlist|#mirrorlist|g; s|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" /etc/yum.repos.d/CentOS-*.repo
+            yum install -y gcc gcc-c++ make python2 openssl-devel
+            curl -fsSL https://nodejs.org/dist/v0.4.12/node-v0.4.12.tar.gz | tar xz -C /tmp
+            cd /tmp/node-v0.4.12
+            ./configure
+            make
+            cp build/default/node /out/node
+          '
+      - uses: actions/cache/save@v4
+        if: steps.node04.outputs.cache-hit != 'true'
+        with:
+          path: ~/node-0.4
+          key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+      - name: 'tape on node 0.4'
+        run: |
+          docker run --rm -v "$HOME/node-0.4:/opt/node04" -v "$PWD:/src" -w /src centos:7 bash -exc '
+            /opt/node04/node -v
+            # tape@5 bin/tape uses `import` as a bare object key (ES5), which node 0.4 rejects; the tape@5
+            # library itself runs there, so require every test file into one tape harness instead.
+            echo "process.argv.slice(2).forEach(function (f) { require(\"/src/\" + f); });" > /tmp/run-tape.js
+            /opt/node04/node /tmp/run-tape.js ${{ inputs.test-filter || 'test/*.js' }}
+          '
 
   node:
     name: 'node < 10'
-    needs: [tests]
+    needs: [latest, nonlatest, node-0_4]
+    if: ${{ ! cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
+      - name: fail if previous jobs failed
+        if: ${{ contains(needs.*.result, 'failure') }}
+        run: exit 1
       - run: 'echo tests completed'
